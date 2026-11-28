@@ -14,12 +14,23 @@ const media = require('../../controllers/admin/mediaController');
 const marketing = require('../../controllers/admin/marketingController');
 const enquiries = require('../../controllers/admin/enquiriesController');
 const settings = require('../../controllers/admin/settingsController');
+const bookings = require('../../controllers/admin/bookingsController');
 
 /* ---------------------------------------------------------------- auth (open) */
 router.post('/auth/login', asyncHandler(auth.login));
 
 /* -------------------------------- everything below this line requires a token */
 router.use(requireAuth);
+
+/* --------------------------------------------------------------- bookings */
+router.get('/bookings', asyncHandler(bookings.list));
+router.get('/bookings/:id/receipts/:receiptId', asyncHandler(bookings.receipt));
+router.get('/bookings/:id', asyncHandler(bookings.detail));
+router.patch('/bookings/:id/status', asyncHandler(bookings.setStatus));
+router.patch('/bookings/:id/payment', asyncHandler(bookings.payment));
+router.post('/bookings/:id/notes', asyncHandler(bookings.addNote));
+router.get('/booking-settings', asyncHandler(bookings.settings));
+router.put('/booking-settings', asyncHandler(bookings.saveSettings));
 
 router.get('/auth/me', asyncHandler(auth.me));
 router.put('/auth/profile', asyncHandler(auth.updateProfile));

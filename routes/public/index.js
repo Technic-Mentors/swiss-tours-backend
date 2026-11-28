@@ -7,6 +7,10 @@ const content = require('../../controllers/public/contentController');
 const vehicles = require('../../controllers/public/vehiclesController');
 const catalog = require('../../controllers/public/catalogController');
 const enquiries = require('../../controllers/public/enquiriesController');
+const bookings = require('../../controllers/public/bookingsController');
+const multer = require('multer');
+const { ApiError, asyncHandler: handleAsync } = require('../../middleware/errorHandler');
+const receiptUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1 } }).single('receipt');
 
 // settings + editable page content
 router.get('/settings', asyncHandler(content.getSettings));
@@ -37,6 +41,13 @@ router.get('/testimonials', asyncHandler(catalog.listTestimonials));
 router.get('/promotions/active', asyncHandler(catalog.activePromotions));
 
 // enquiries + whatsapp
+router.get('/bookings/options', handleAsync(bookings.options));
+router.post('/bookings/route', handleAsync(bookings.calculate));
+router.post('/bookings/quote', handleAsync(bookings.calculate));
+router.post('/bookings', (req,res,next)=>receiptUpload(req,res,(err)=>{
+  if(err) return next(err.code==='LIMIT_FILE_SIZE' ? ApiError.badRequest('Receipt must be 5 MB or smaller.','file_too_large') : err);
+  next();
+}), handleAsync(bookings.submit));
 router.post('/enquiries', asyncHandler(enquiries.create));
 router.post('/whatsapp-clicks', asyncHandler(enquiries.trackClick));
 router.get('/whatsapp-message', asyncHandler(enquiries.previewMessage));

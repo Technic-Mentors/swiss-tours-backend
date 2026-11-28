@@ -91,12 +91,15 @@ if (imagesOnly) {
       await conn.query(`USE \`${env.db.database}\``);
       console.log('Applying additive migrations (existing data is preserved)...');
       await runFile(conn, path.join('migrations', '001_activity_logs.sql'));
+      await runFile(conn, path.join('migrations', '002_bookings.sql'));
       return;
     }
 
     if (!seedOnly) {
       console.log('Applying schema (this drops and recreates the database)...');
       await runFile(conn, 'schema.sql');
+      await runFile(conn, path.join('migrations', '001_activity_logs.sql'));
+      await runFile(conn, path.join('migrations', '002_bookings.sql'));
     }
 
     console.log('Seeding...');

@@ -2,6 +2,7 @@
 
 const { query } = require('../../config/db');
 const v = require('../../middleware/validate');
+const mailer = require('../../utils/mailer');
 
 /* ------------------------------------------------------------------ dates */
 
@@ -300,6 +301,10 @@ async function stats(req, res) {
       (SELECT COUNT(*) FROM vehicles)                                          AS vehicles_total,
       (SELECT COUNT(*) FROM vehicles WHERE is_visible = 1)                     AS vehicles_active,
       (SELECT COUNT(*) FROM enquiries WHERE status = 'new')                    AS enquiries_new,
+      (SELECT COUNT(*) FROM bookings
+        WHERE status IN ('pending','pending_payment_verification','payment_verified'))
+                                                                               AS bookings_open,
+      (SELECT COUNT(*) FROM bookings)                                          AS bookings_total,
       (SELECT COUNT(*) FROM enquiries)                                         AS enquiries_total,
       (SELECT COUNT(*) FROM whatsapp_clicks
         WHERE clicked_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01'))                AS clicks_this_month,
@@ -311,7 +316,11 @@ async function stats(req, res) {
 
   const numeric = {};
   for (const [key, value] of Object.entries(row)) numeric[key] = Number(value || 0);
-  res.json({ stats: numeric });
+
+  /* Whether email can be sent at all. Without it a booking is saved and shown
+     here but nobody is told about it, and the only clue was a line in the
+     server log - so the panel says so itself. */
+  res.json({ stats: { ...numeric, mail_configured: mailer.isConfigured() } });
 }
 
 module.exports = { overview, exportEnquiries, stats };
