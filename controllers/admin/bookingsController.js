@@ -99,15 +99,19 @@ async function receipt(req,res){
 }
 
 async function settings(req,res){
-  const [rows,vehicles,routes]=await Promise.all([
+  const [rows,vehicles,locations,routePrices,bands]=await Promise.all([
     query('SELECT setting_key,setting_value FROM booking_settings'),
-    query('SELECT id,name,slug,passengers,suitcases,is_visible FROM vehicles ORDER BY sort_order,id'),
-    query('SELECT * FROM fixed_route_pricing ORDER BY id DESC'),
+    query(`SELECT v.id,v.name,v.slug,v.passengers,v.suitcases,v.is_visible,c.name AS class_name
+             FROM vehicles v LEFT JOIN vehicle_categories c ON c.id=v.category_id
+            ORDER BY v.sort_order,v.id`),
+    query('SELECT id,name,postcode,country,lat,lng,is_origin,sort_order,is_enabled FROM booking_locations ORDER BY sort_order,id'),
+    query('SELECT location_id,vehicle_id,price FROM route_prices'),
+    query('SELECT id,from_km,to_km,vehicle_id,mode,rate,reference_location_id,sort_order FROM distance_bands ORDER BY sort_order,from_km'),
   ]);
   const config=Object.fromEntries(rows.map(x=>[x.setting_key,x.setting_value]));
-  for(const key of ['bank_details','booking_rules','pricing_rules','email_templates']){try{config[key]=JSON.parse(config[key]||'{}');}catch{config[key]={};}}
+  for(const key of ['bank_details','booking_rules','email_templates']){try{config[key]=JSON.parse(config[key]||'{}');}catch{config[key]={};}}
   const pricing=await query('SELECT * FROM vehicle_pricing');
-  res.json({settings:config,vehicles,pricing,fixedRoutes:routes});
+  res.json({settings:config,vehicles,pricing,locations,routePrices,bands});
 }
 
 async function saveSettings(req,res){
@@ -120,6 +124,10 @@ async function saveSettings(req,res){
   if(Object.keys(pricingRules).some(k=>!surchargeKeys.includes(k))) throw ApiError.badRequest('Invalid pricing setting.');
   const emailKeys=['customer_received_subject','customer_received_body','admin_new_subject','admin_new_body','status_subject','status_body','payment_rejected_subject','payment_rejected_body'];
   if(Object.keys(emailTemplates).some(k=>!emailKeys.includes(k))||Object.values(emailTemplates).some(v=>String(v).length>4000)) throw ApiError.badRequest('Invalid booking email template.');
+  for(const byVehicle of Object.values(body.route_prices||{})){
+    for(const raw of Object.values(byVehicle||{})) if(Number.isNaN(money(raw))) throw ApiError.badRequest('Every route price must be a number, or left empty.');
+  }
+  for(const band of body.distance_bands||[]) if(band.mode==='per_km'&&Number.isNaN(money(band.rate))) throw ApiError.badRequest('Every distance rate must be a number, or left empty.');
   for(const [id,row] of Object.entries(body.vehicle_pricing||{})){
     for(const key of ['base_fare','per_km_rate','minimum_fare']) if(Number.isNaN(money(row[key]))) throw ApiError.badRequest(`Invalid ${key} for vehicle ${id}.`);
   }
@@ -129,15 +137,26 @@ async function saveSettings(req,res){
       const vehicleId=Number(id); if(!Number.isInteger(vehicleId)||vehicleId<1) continue;
       await conn.execute(`INSERT INTO vehicle_pricing (vehicle_id,base_fare,per_km_rate,minimum_fare,is_available) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE base_fare=VALUES(base_fare),per_km_rate=VALUES(per_km_rate),minimum_fare=VALUES(minimum_fare),is_available=VALUES(is_available)`,[vehicleId,money(row.base_fare),money(row.per_km_rate),money(row.minimum_fare),row.is_available?1:0]);
     }
-    const requestedIds=(body.fixed_routes||[]).map(r=>Number(r.id)).filter(Number.isInteger);
-    const [existingRoutes]=await conn.query('SELECT id FROM fixed_route_pricing');
-    for(const row of existingRoutes){const rid=Number(row.id);if(!requestedIds.includes(rid))await conn.execute('DELETE FROM fixed_route_pricing WHERE id=?',[rid]);}
-    for(const route of body.fixed_routes||[]){
-      const name=String(route.route_name||'').trim(), pickup=String(route.pickup_match||'').trim(), dropoff=String(route.dropoff_match||'').trim(), amount=money(route.fixed_price);
-      if(!name&&!pickup&&!dropoff&&route.id) { await conn.execute('DELETE FROM fixed_route_pricing WHERE id=?',[Number(route.id)]); continue; }
-      if(!name||!pickup||!dropoff||!Number.isFinite(amount)) continue;
-      if(route.id) await conn.execute('UPDATE fixed_route_pricing SET route_name=?,pickup_match=?,dropoff_match=?,vehicle_id=?,fixed_price=?,is_enabled=? WHERE id=?',[name,pickup,dropoff,route.vehicle_id||null,amount,route.is_enabled?1:0,Number(route.id)]);
-      else await conn.execute('INSERT INTO fixed_route_pricing (route_name,pickup_match,dropoff_match,vehicle_id,fixed_price,is_enabled) VALUES (?,?,?,?,?,?)',[name,pickup,dropoff,route.vehicle_id||null,amount,route.is_enabled?1:0]);
+    /* Route prices arrive as a grid: one entry per destination and class.
+       Only the cells that were sent are touched, so a half-filled sheet
+       never wipes the rest, and an empty cell removes that one price. */
+    for(const [locationId,byVehicle] of Object.entries(body.route_prices||{})){
+      const lid=Number(locationId); if(!Number.isInteger(lid)||lid<1) continue;
+      for(const [vehicleId,raw] of Object.entries(byVehicle||{})){
+        const vid=Number(vehicleId); if(!Number.isInteger(vid)||vid<1) continue;
+        const amount=money(raw);
+        if(amount===null) await conn.execute('DELETE FROM route_prices WHERE location_id=? AND vehicle_id=?',[lid,vid]);
+        else await conn.execute('INSERT INTO route_prices (location_id,vehicle_id,price) VALUES (?,?,?) ON DUPLICATE KEY UPDATE price=VALUES(price)',[lid,vid,amount]);
+      }
+    }
+    for(const band of body.distance_bands||[]){
+      const id=Number(band.id); if(!Number.isInteger(id)||id<1) continue;
+      if(band.mode==='per_km') await conn.execute('UPDATE distance_bands SET rate=? WHERE id=?',[money(band.rate),id]);
+      else await conn.execute('UPDATE distance_bands SET reference_location_id=? WHERE id=?',[Number(band.reference_location_id)||null,id]);
+    }
+    for(const [locationId,enabled] of Object.entries(body.location_enabled||{})){
+      const lid=Number(locationId); if(!Number.isInteger(lid)||lid<1) continue;
+      await conn.execute('UPDATE booking_locations SET is_enabled=? WHERE id=?',[enabled?1:0,lid]);
     }
   });
   res.json({message:'Booking settings saved.'});

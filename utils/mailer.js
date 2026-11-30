@@ -3,7 +3,14 @@
 const nodemailer = require('nodemailer');
 const env = require('../config/env');
 const settings = require('./settings');
+const fs = require('fs');
+const path = require('path');
 const { queryOne } = require('../config/db');
+
+/* Where submitted receipts are stored. Kept as a literal rather than imported
+   from the bookings controller, which requires this file - a cycle would
+   leave one of the two half-built at load time. */
+const RECEIPT_ROOT = path.join(__dirname, '..', 'private', 'receipts');
 const { normalizeWhatsAppNumber } = require('./phone');
 
 /**
@@ -314,6 +321,43 @@ function noteBlock(text) {
 
 /** Booking lifecycle mail. Delivery errors are returned/logged by caller and
  * never affect a booking already committed to the database. */
+/**
+ * Looks up the receipt so the business copy can carry it as an attachment.
+ *
+ * The file lives outside the web root and cannot be linked to, so without
+ * this the only way to see a payment receipt is to open the admin panel.
+ * Attaching it means the whole conversation - the booking, the proof of
+ * payment, and the reply - happens in one inbox thread.
+ *
+ * It never goes to the customer: they are the one who sent it.
+ */
+async function receiptAttachment(booking) {
+  if (!booking?.id) return [];
+  try {
+    const row = await queryOne(
+      'SELECT file_name, stored_name, mime_type, file_size FROM booking_payments WHERE booking_id=? ORDER BY id DESC LIMIT 1',
+      [booking.id],
+    );
+    if (!row) return [];
+
+    const file = path.join(RECEIPT_ROOT, path.basename(row.stored_name));
+    if (!fs.existsSync(file)) return [];
+
+    /* Gmail refuses anything over 25 MB and the form caps uploads at 5 MB,
+       so this is a guard against a file that got there another way. */
+    if (Number(row.file_size) > 20 * 1024 * 1024) return [];
+
+    return [{
+      filename: String(row.file_name || 'receipt').replace(/[\r\n"]/g, '_').slice(0, 180),
+      path: file,
+      contentType: row.mime_type || 'application/octet-stream',
+    }];
+  } catch (err) {
+    console.error('[mail] Could not attach the receipt:', err.message);
+    return [];
+  }
+}
+
 async function sendBookingMail({ kind, booking, note = '' }) {
   const transport = getTransporter();
   if (!transport) {
@@ -473,6 +517,7 @@ async function sendBookingMail({ kind, booking, note = '' }) {
         from: `Swiss Tour & Transfer <${env.gmail.user}>`,
         to: toAdmin,
         replyTo: booking.email || undefined,
+        attachments: booking.payment_method === 'bank_transfer' ? await receiptAttachment(booking) : [],
         subject: kind === 'new' ? adminSubject : subject,
         text: asText(kind === 'new' ? adminBody : customerBody, [...customerRows, ...journey]),
         html: adminHtml,

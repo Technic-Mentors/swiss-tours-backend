@@ -89,81 +89,263 @@ function parsedConfig(rows) {
  * must never drop it out of booking. A vehicle with no pricing row yet counts
  * as available and simply goes out for a manual quote.
  */
-async function options(req, res) {
-  const vehicles = await query(`SELECT v.id, v.name, v.tagline, v.description, v.passengers, v.suitcases, v.hand_bags, v.is_visible, v.sort_order, v.slug,
-    (SELECT file_path FROM vehicle_photos p WHERE p.vehicle_id=v.id AND p.is_cover=1 LIMIT 1) AS image,
-    p.base_fare, p.per_km_rate, p.minimum_fare, COALESCE(p.is_available,1) AS is_available
-    FROM vehicles v LEFT JOIN vehicle_pricing p ON p.vehicle_id=v.id
-    WHERE v.is_visible=1 AND COALESCE(p.is_available,1)=1 ORDER BY v.sort_order, v.id`);
-  const [sRows, routes] = await Promise.all([
-    query('SELECT setting_key, setting_value FROM booking_settings WHERE setting_key IN (\'bank_details\',\'booking_rules\')'),
-    query('SELECT id, route_name, pickup_match, dropoff_match, vehicle_id, fixed_price FROM fixed_route_pricing WHERE is_enabled=1'),
+/* ------------------------------------------------------------- pricing */
+
+/**
+ * The rate sheet. Three small tables that every quote reads, so they are
+ * fetched together and indexed once rather than queried per vehicle.
+ */
+async function loadPricing() {
+  const [locations, prices, bands] = await Promise.all([
+    query('SELECT id,name,postcode,country,lat,lng,is_origin FROM booking_locations WHERE is_enabled=1 ORDER BY sort_order,id'),
+    query('SELECT location_id,vehicle_id,price FROM route_prices'),
+    query('SELECT from_km,to_km,vehicle_id,mode,rate,reference_location_id FROM distance_bands ORDER BY sort_order,from_km'),
   ]);
-  const config = parsedConfig(sRows);
-  res.json({ vehicles, bank: config.bank || {}, rules: {enable_return:true,enable_chauffeur:true,enable_bank_transfer:false,...(config.rules||{})}, fixedRoutes: routes });
+  const priceFor = new Map(prices.map((p) => [`${p.location_id}:${p.vehicle_id}`, Number(p.price)]));
+  return { locations, priceFor, bands };
 }
 
+const findLocation = (pricing, id) => pricing.locations.find((l) => Number(l.id) === Number(id)) || null;
+
+/**
+ * The flat price for a journey between two locations off the list.
+ *
+ * A route is a Zurich end - the airport or the city - and a priced place.
+ * Which way round the guest is travelling makes no difference to the fare,
+ * so the pair is matched in either direction. Airport to city is the one
+ * case where both ends are origins; there the city's own row is the price.
+ */
+function fixedPriceFor(pricing, fromId, toId, vehicleId) {
+  const from = findLocation(pricing, fromId);
+  const to = findLocation(pricing, toId);
+  if (!from || !to || from.id === to.id) return null;
+
+  const key = (l) => `${l.id}:${vehicleId}`;
+  const priced = (l) => pricing.priceFor.has(key(l));
+
+  let end = null;
+  if (Number(from.is_origin) === 1 && priced(to)) end = to;
+  else if (Number(to.is_origin) === 1 && priced(from)) end = from;
+  else if (Number(from.is_origin) === 1 && Number(to.is_origin) === 1) end = priced(to) ? to : priced(from) ? from : null;
+
+  return end ? pricing.priceFor.get(key(end)) ?? null : null;
+}
+
+/**
+ * What a driven distance costs when the journey is not on the list.
+ *
+ * The short bands charge a named route's price rather than a rate - under
+ * 16 km costs what Zurich City costs, and so on - because that is how the
+ * rate sheet is written.
+ */
+function bandPriceFor(pricing, km, vehicleId) {
+  const band = pricing.bands.find(
+    (b) =>
+      Number(b.vehicle_id) === Number(vehicleId) &&
+      km >= Number(b.from_km) &&
+      (b.to_km === null || b.to_km === undefined || km < Number(b.to_km)),
+  );
+  if (!band) return null;
+
+  if (band.mode === 'per_km') {
+    return band.rate === null ? null : Math.round(km * Number(band.rate) * 100) / 100;
+  }
+  const reference = pricing.priceFor.get(`${band.reference_location_id}:${vehicleId}`);
+  return reference === undefined ? null : reference;
+}
+
+/** The vehicles the booking form offers, with their class from the category. */
+async function bookableVehicles() {
+  return query(`SELECT v.id, v.name, v.tagline, v.description, v.passengers, v.suitcases, v.hand_bags, v.sort_order, v.slug,
+    c.name AS class_name,
+    (SELECT file_path FROM vehicle_photos p WHERE p.vehicle_id=v.id AND p.is_cover=1 LIMIT 1) AS image,
+    COALESCE(p.is_available,1) AS is_available
+    FROM vehicles v
+    LEFT JOIN vehicle_pricing p ON p.vehicle_id=v.id
+    LEFT JOIN vehicle_categories c ON c.id=v.category_id
+    WHERE v.is_visible=1 AND COALESCE(p.is_available,1)=1 ORDER BY v.sort_order, v.id`);
+}
+
+/**
+ * The published rate sheet, for the public rates page. Same tables the quote
+ * reads, so a price changed in the admin panel shows here immediately.
+ */
+async function rates(req, res) {
+  const [vehicles, pricing] = await Promise.all([bookableVehicles(), loadPricing()]);
+  const columns = vehicles.map((v) => ({ id: v.id, name: v.name, className: v.class_name, passengers: v.passengers, suitcases: v.suitcases }));
+
+  const rows = pricing.locations
+    .filter((l) => columns.some((c) => pricing.priceFor.has(`${l.id}:${c.id}`)))
+    .map((l) => ({
+      id: l.id,
+      name: l.name,
+      postcode: l.postcode,
+      country: l.country,
+      prices: Object.fromEntries(columns.map((c) => [c.id, pricing.priceFor.get(`${l.id}:${c.id}`) ?? null])),
+    }));
+
+  const origins = pricing.locations.filter((l) => Number(l.is_origin) === 1).map((l) => l.name);
+
+  /* The bands, in the shape the page prints them: one row per band with a
+     column per vehicle, and the short bands naming the route they borrow. */
+  const bandRows = [];
+  for (const band of pricing.bands) {
+    const key = `${band.from_km}-${band.to_km ?? ''}`;
+    let row = bandRows.find((b) => b.key === key);
+    if (!row) {
+      row = { key, fromKm: Number(band.from_km), toKm: band.to_km === null ? null : Number(band.to_km), mode: band.mode, reference: null, prices: {} };
+      bandRows.push(row);
+    }
+    if (band.mode === 'per_km') row.prices[band.vehicle_id] = Number(band.rate);
+    else {
+      row.reference = findLocation(pricing, band.reference_location_id)?.name ?? null;
+      row.prices[band.vehicle_id] = pricing.priceFor.get(`${band.reference_location_id}:${band.vehicle_id}`) ?? null;
+    }
+  }
+
+  res.json({ origins, columns, rows, bands: bandRows, currency: 'CHF' });
+}
+
+async function options(req, res) {
+  const [vehicles, pricing, sRows] = await Promise.all([
+    bookableVehicles(),
+    loadPricing(),
+    query("SELECT setting_key, setting_value FROM booking_settings WHERE setting_key IN ('bank_details','booking_rules')"),
+  ]);
+  const config = parsedConfig(sRows);
+  /* A location you can be driven TO for a listed price, as opposed to one
+     that is only ever a starting point. */
+  const pricedIds = new Set([...pricing.priceFor.keys()].map((k) => Number(k.split(':')[0])));
+  res.json({
+    vehicles,
+    locations: pricing.locations.map((l) => ({
+      id: l.id,
+      name: l.name,
+      postcode: l.postcode,
+      country: l.country,
+      isOrigin: Number(l.is_origin) === 1,
+      hasPrice: pricedIds.has(Number(l.id)),
+    })),
+    bank: config.bank || {},
+    rules: { enable_return: true, enable_chauffeur: true, enable_bank_transfer: false, ...(config.rules || {}) },
+  });
+}
+
+/**
+ * A quote.
+ *
+ * Three ways a journey gets a price, in order: straight off the rate sheet
+ * when both ends were picked from the list, from the distance bands when an
+ * address was typed and we can route it, and otherwise not at all - the
+ * booking is still taken and the team quotes it by hand.
+ *
+ * No surcharges. The sheet's prices are what the journey costs.
+ */
 async function calculate(req, res) {
   const body = req.body || {};
+  const vehicleId = Number.isInteger(Number(body.vehicle_id)) && Number(body.vehicle_id) > 0 ? Number(body.vehicle_id) : null;
+  const wantsReturn = Boolean(body.return_trip);
+
+  const [vehicles, pricing] = await Promise.all([bookableVehicles(), loadPricing()]);
+
+  const fromId = Number(body.from_location_id) || null;
+  const toId = Number(body.to_location_id) || null;
+  const pack = (estimates, extra) => {
+    const chosen = vehicleId ? estimates[vehicleId] : null;
+    res.json({
+      available: true,
+      estimates,
+      estimate: chosen?.estimate ?? null,
+      breakdown: chosen?.breakdown ?? null,
+      manualQuote: vehicleId ? chosen?.estimate == null : false,
+      ...extra,
+    });
+  };
+
+  /* ---- on the list ---- */
+  if (fromId && toId) {
+    const from = findLocation(pricing, fromId);
+    const to = findLocation(pricing, toId);
+    const a = from && from.lat != null ? [Number(from.lat), Number(from.lng)] : null;
+    const b = to && to.lat != null ? [Number(to.lat), Number(to.lng)] : null;
+
+    const legs = vehicles.map((v) => [v.id, fixedPriceFor(pricing, fromId, toId, v.id)]);
+    const onTheSheet = legs.some(([, leg]) => leg !== null);
+
+    if (onTheSheet) {
+      const estimates = {};
+      for (const [id, leg] of legs) {
+        const total = leg === null ? null : wantsReturn ? Math.round(leg * 2 * 100) / 100 : leg;
+        estimates[id] = {
+          estimate: total,
+          breakdown: leg === null ? null : { source: 'fixed_route', outbound: leg, return: wantsReturn ? leg : 0, surcharges: 0, from: from?.name, to: to?.name },
+        };
+      }
+      /* The map and the "about an hour" line are worth having, but the fare
+         does not depend on them - a routing failure here changes nothing. */
+      let out = null;
+      if (a && b) {
+        try { out = await routeBetween(a, b); } catch { out = null; }
+      }
+      return pack(estimates, { fixedRoute: true, outbound: out, return: null, from: a, to: b });
+    }
+
+    /* Two places off the list with no fare between them - Wallisellen to
+       Winterthur, say. We know where both are, so it is still a journey we
+       can measure and charge for by the band. */
+    if (a && b) {
+      let out = null;
+      try { out = await routeBetween(a, b); } catch { out = null; }
+      if (out) {
+        const estimates = {};
+        for (const v of vehicles) {
+          const leg = bandPriceFor(pricing, out.distanceKm, v.id);
+          const total = leg === null ? null : wantsReturn ? Math.round(leg * 2 * 100) / 100 : leg;
+          estimates[v.id] = {
+            estimate: total,
+            breakdown: leg === null ? null : { source: 'distance_band', outbound: leg, return: wantsReturn ? leg : 0, surcharges: 0, km: out.distanceKm },
+          };
+        }
+        return pack(estimates, { fixedRoute: false, outbound: out, return: null, from: a, to: b });
+      }
+    }
+
+    return pack(Object.fromEntries(vehicles.map((v) => [v.id, { estimate: null, breakdown: null }])), { fixedRoute: false, outbound: null, return: null, from: a, to: b });
+  }
+
+  /* ---- typed address: route it, then read the band ---- */
   const origin = point(body.pickup_lat, body.pickup_lng);
   const destination = point(body.dropoff_lat, body.dropoff_lng);
   if (!origin || !destination) throw ApiError.badRequest('Choose pickup and drop-off results from the location suggestions.', 'bad_coordinates');
-  const settingRows = await query("SELECT setting_key,setting_value FROM booking_settings WHERE setting_key IN ('pricing_rules','booking_rules')");
-  const rawSettings = Object.fromEntries(settingRows.map((r) => [r.setting_key, r.setting_value]));
+
+  const settingRows = await query("SELECT setting_key,setting_value FROM booking_settings WHERE setting_key='booking_rules'");
   let bookingRules = {};
-  try { bookingRules = JSON.parse(rawSettings.booking_rules || '{}'); } catch { bookingRules = {}; }
-  /* Checked before routing, so an address on the wrong continent costs no
-     OSRM call at all. */
+  try { bookingRules = JSON.parse(settingRows[0]?.setting_value || '{}'); } catch { bookingRules = {}; }
+
   if (outsideServiceArea([origin, destination], serviceRadiusKm(bookingRules))) {
     return res.status(200).json({ available: false, outOfArea: true, manualQuote: true, message: 'That journey is outside the area we price online. You can still continue and our team will quote it for you.' });
   }
+
   let out;
   try { out = await routeBetween(origin, destination); }
-  catch (err) { return res.status(200).json({ available: false, manualQuote: true, message: 'We could not calculate this route right now. You can continue and our team will confirm the price.' }); }
+  catch { return res.status(200).json({ available: false, manualQuote: true, message: 'We could not calculate this route right now. You can continue and our team will confirm the price.' }); }
+
   let back = null;
-  if (body.return_trip) {
+  if (wantsReturn) {
     try { back = await routeBetween(destination, origin); } catch { back = null; }
   }
-  const vehicleId = Number.isInteger(Number(body.vehicle_id)) && Number(body.vehicle_id)>0 ? Number(body.vehicle_id) : null;
-  const pricingRows = vehicleId ? await query(`SELECT v.id AS vehicle_id,p.base_fare,p.per_km_rate,p.minimum_fare FROM vehicles v LEFT JOIN vehicle_pricing p ON p.vehicle_id=v.id WHERE v.id=? AND v.is_visible=1 AND COALESCE(p.is_available,1)=1`, [vehicleId]) : await query(`SELECT v.id AS vehicle_id,p.base_fare,p.per_km_rate,p.minimum_fare FROM vehicles v LEFT JOIN vehicle_pricing p ON p.vehicle_id=v.id WHERE v.is_visible=1 AND COALESCE(p.is_available,1)=1`);
-  let surcharges = {};
-  try { surcharges = JSON.parse(rawSettings.pricing_rules || '{}'); } catch { surcharges = {}; }
-  let estimate = null;
-  let breakdown = null;
-  const pickupLabel=String(body.pickup||'').trim().toLowerCase(), dropoffLabel=String(body.dropoff||'').trim().toLowerCase();
-  const estimates={};
-  for(const pricing of pricingRows){
-    let current=null, detail=null;
-    const fixedFor=async(from,to)=>queryOne(`SELECT * FROM fixed_route_pricing WHERE is_enabled=1 AND (vehicle_id IS NULL OR vehicle_id=?) AND LOWER(?) LIKE CONCAT('%',LOWER(pickup_match),'%') AND LOWER(?) LIKE CONCAT('%',LOWER(dropoff_match),'%') ORDER BY vehicle_id IS NULL,id LIMIT 1`,[pricing.vehicle_id,from,to]);
-    const fixedOut=await fixedFor(pickupLabel,dropoffLabel), fixedBack=back?await fixedFor(dropoffLabel,pickupLabel):null;
-    const configured=pricing.base_fare!==null&&pricing.per_km_rate!==null&&pricing.minimum_fare!==null;
-    const legPrice=(km,fixed)=>fixed?Number(fixed.fixed_price):configured?Math.max(Number(pricing.minimum_fare),Number(pricing.base_fare)+km*Number(pricing.per_km_rate)):null;
-    const outPrice=legPrice(out.distanceKm,fixedOut), backPrice=back?legPrice(back.distanceKm,fixedBack):0;
-    if(outPrice!==null&&backPrice!==null&&(!body.return_trip||back)){
-      const airportPickup=body.airport_pickup?Number(surcharges.airport||0):0;
-      const airportReturn=back&&/airport/i.test(dropoffLabel)?Number(surcharges.airport||0):0;
-      const inNightWindow=(raw)=>{if(!raw||!surcharges.night_start||!surcharges.night_end)return false;const time=new Date(raw).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/Zurich'});const m=(x)=>{const [h,min]=x.split(':').map(Number);return h*60+min;};const t=m(time),a=m(surcharges.night_start),b=m(surcharges.night_end);return a<=b?t>=a&&t<b:t>=a||t<b;};
-      /* Whether the out-of-hours window applies is decided by the clock alone.
-         Deriving it from the fee instead would make a blank fee look like "no
-         night leg", so the incomplete-config check below could never fire and
-         a 23:30 pickup would quietly be sold with no night surcharge. */
-      const nightOutApplies=inNightWindow(body.pickup_at), nightBackApplies=Boolean(back)&&inNightWindow(body.return_at);
-      const nightOut=nightOutApplies?Number(surcharges.night||0):0, nightBack=nightBackApplies?Number(surcharges.night||0):0;
-      const allowance=Math.max(0,Number(surcharges.waiting_allowance_minutes)||0),waited=Math.max(0,Number(body.waiting_minutes)||0),waitCharge=Math.max(0,waited-allowance)/60*(Number(surcharges.waiting_rate)||0);
-      const incompleteAirport=(Boolean(body.airport_pickup||back&&/airport/i.test(dropoffLabel))&&(surcharges.airport===undefined||surcharges.airport===''));
-      const hasNightWindow=Boolean(surcharges.night_start||surcharges.night_end), hasNightFee=surcharges.night!==undefined&&surcharges.night!=='', incompleteNightWindow=(hasNightWindow||hasNightFee)&&(!surcharges.night_start||!surcharges.night_end);
-      const incompleteNight=(nightOutApplies||nightBackApplies)&&(surcharges.night===undefined||surcharges.night==='');
-      const incompleteWaiting=waited>0&&(surcharges.waiting_allowance_minutes===undefined||surcharges.waiting_allowance_minutes==='')||waited>allowance&&(surcharges.waiting_rate===undefined||surcharges.waiting_rate==='');
-      if(incompleteAirport||incompleteNightWindow||incompleteNight||incompleteWaiting){estimates[pricing.vehicle_id]={estimate:null,breakdown:null};continue;}
-      const surcharge=airportPickup+airportReturn+nightOut+nightBack+waitCharge,total=outPrice+backPrice+surcharge;
-      current=Math.round(total*100)/100;
-      detail={outbound:Math.round(outPrice*100)/100,return:Math.round(backPrice*100)/100,surcharges:Math.round(surcharge*100)/100,airport:airportPickup+airportReturn,night:nightOut+nightBack,waiting:Math.round(waitCharge*100)/100,fixedRouteIds:[fixedOut?.id,fixedBack?.id].filter(Boolean),baseFare:configured?Number(pricing.base_fare):null,perKmRate:configured?Number(pricing.per_km_rate):null,minimumFare:configured?Number(pricing.minimum_fare):null,rateSnapshot:{...pricing},surchargeSnapshot:surcharges};
-    }
-    if(body.return_trip&&!back)current=null;
-    estimates[pricing.vehicle_id]={estimate:current,breakdown:detail};
+
+  const estimates = {};
+  for (const v of vehicles) {
+    const outPrice = bandPriceFor(pricing, out.distanceKm, v.id);
+    const backPrice = wantsReturn ? (back ? bandPriceFor(pricing, back.distanceKm, v.id) : null) : 0;
+    const total = outPrice === null || backPrice === null ? null : Math.round((outPrice + backPrice) * 100) / 100;
+    estimates[v.id] = {
+      estimate: total,
+      breakdown: total === null ? null : { source: 'distance_band', outbound: outPrice, return: backPrice, surcharges: 0, km: out.distanceKm, returnKm: back?.distanceKm ?? null },
+    };
   }
-  if(vehicleId){estimate=estimates[vehicleId]?.estimate??null;breakdown=estimates[vehicleId]?.breakdown??null;}
-  res.json({ available: true, outbound: out, return: back, estimate, breakdown, estimates, manualQuote: vehicleId?Boolean(estimate===null||(body.return_trip&&!back)):false });
+  return pack(estimates, { fixedRoute: false, outbound: out, return: back });
 }
 
 function validDatetime(raw, enforceAdvance = true) {
@@ -215,17 +397,31 @@ async function submit(req, res) {
   if(!Number.isInteger(waitingMinutes)||waitingMinutes<0||waitingMinutes>1440) throw ApiError.badRequest('Waiting time must be between 0 and 1,440 minutes.');
   const receipt = inspectReceipt(req.file);
   if (body.payment_method === 'bank_transfer' && !receipt) throw ApiError.badRequest('Upload your bank transfer receipt to continue.');
+  /* A journey picked off the list is priced from the rate sheet and needs no
+     coordinates at all; a typed address needs them. Either way the price is
+     worked out here, on the server, from the same code the quote uses. */
+  const pricing = await loadPricing();
+  const fromLocation = Number(body.from_location_id) || null;
+  const toLocation = Number(body.to_location_id) || null;
+  const onTheList = Boolean(fromLocation && toLocation && findLocation(pricing, fromLocation) && findLocation(pricing, toLocation));
+
   const origin = point(body.pickup_lat, body.pickup_lng), destination = point(body.dropoff_lat, body.dropoff_lng);
   let route = null, returnRoute = null;
   if (origin && destination && !outsideServiceArea([origin, destination], serviceRadiusKm(rules))) {
     try { route = await routeBetween(origin, destination); } catch { route = null; }
     if (body.return_trip) try { returnRoute = await routeBetween(destination, origin); } catch { returnRoute = null; }
   }
+
   let priceInfo = { estimate: null, breakdown: null, manualQuote: true };
-  if (route) {
+  if (onTheList || route) {
     const fakeRes = { status() { return this; }, json(value) { priceInfo = value; } };
     await calculate({ body: { ...body, vehicle_id: vehicle.id } }, fakeRes);
   }
+  /* The listed end of the route, so the booking records which row priced it
+     even after the rate sheet changes. */
+  const routeLocationId = onTheList
+    ? (Number(findLocation(pricing, fromLocation).is_origin) === 1 ? toLocation : fromLocation)
+    : null;
   /* Bank transfer is only honest once there is a figure to transfer. The form
      hides it without one, and this is the same rule on the server: a request
      that arrives anyway is refused before the receipt is written to disk, so
@@ -237,8 +433,8 @@ async function submit(req, res) {
   const status = body.payment_method === 'bank_transfer' ? 'pending_payment_verification' : 'pending';
   let receiptStoredPath=null, connectionResult;
   try { connectionResult = await transaction(async (conn) => {
-    const [insert] = await conn.execute(`INSERT INTO bookings (reference,idempotency_key,status,payment_method,full_name,email,phone,country,pickup,dropoff,pickup_lat,pickup_lng,dropoff_lat,dropoff_lng,pickup_at,return_at,return_trip,passengers,suitcases,waiting_minutes,flight_number,requirements,vehicle_id,vehicle_name,distance_km,duration_minutes,return_distance_km,return_duration_minutes,route_geometry,return_route_geometry,pricing_snapshot,estimated_total,manual_quote)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, [reference,idempotencyKey,status,body.payment_method,body.full_name.trim(),body.email.trim().toLowerCase(),digits,body.country||null,body.pickup.trim(),body.dropoff.trim(),origin?.[0]??null,origin?.[1]??null,destination?.[0]??null,destination?.[1]??null,pickupAt,returnAt,body.return_trip?1:0,pax,luggage,waitingMinutes,body.flight_number||null,body.requirements||null,vehicle.id,vehicle.name,route?.distanceKm??null,route?.durationMinutes??null,returnRoute?.distanceKm??null,returnRoute?.durationMinutes??null,route?.geometry?JSON.stringify(route.geometry):null,returnRoute?.geometry?JSON.stringify(returnRoute.geometry):null,priceInfo.breakdown?JSON.stringify(priceInfo.breakdown):null,priceInfo.estimate,priceInfo.manualQuote?1:0]);
+    const [insert] = await conn.execute(`INSERT INTO bookings (reference,idempotency_key,status,payment_method,full_name,email,phone,country,pickup,dropoff,pickup_lat,pickup_lng,dropoff_lat,dropoff_lng,route_location_id,pickup_at,return_at,return_trip,passengers,suitcases,waiting_minutes,flight_number,requirements,vehicle_id,vehicle_name,distance_km,duration_minutes,return_distance_km,return_duration_minutes,route_geometry,return_route_geometry,pricing_snapshot,estimated_total,manual_quote)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, [reference,idempotencyKey,status,body.payment_method,body.full_name.trim(),body.email.trim().toLowerCase(),digits,body.country||null,body.pickup.trim(),body.dropoff.trim(),origin?.[0]??null,origin?.[1]??null,destination?.[0]??null,destination?.[1]??null,routeLocationId,pickupAt,returnAt,body.return_trip?1:0,pax,luggage,waitingMinutes,body.flight_number||null,body.requirements||null,vehicle.id,vehicle.name,route?.distanceKm??null,route?.durationMinutes??null,returnRoute?.distanceKm??null,returnRoute?.durationMinutes??null,route?.geometry?JSON.stringify(route.geometry):null,returnRoute?.geometry?JSON.stringify(returnRoute.geometry):null,priceInfo.breakdown?JSON.stringify(priceInfo.breakdown):null,priceInfo.estimate,priceInfo.manualQuote?1:0]);
     const id = insert.insertId;
     await conn.execute('INSERT INTO booking_status_history (booking_id,old_status,new_status,note) VALUES (?,NULL,?,?)', [id,status,'Booking submitted by customer']);
     if (receipt) {
@@ -254,4 +450,4 @@ async function submit(req, res) {
   res.status(201).json({ id: connectionResult, reference, status, message: 'Your booking request has been received. Our team will review your details and confirm your booking shortly.' });
 }
 
-module.exports = { options, calculate, submit, routeBetween, STATUS, PRIVATE_ROOT };
+module.exports = { options, calculate, submit, rates, routeBetween, STATUS, PRIVATE_ROOT };

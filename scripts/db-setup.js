@@ -92,6 +92,7 @@ if (imagesOnly) {
       console.log('Applying additive migrations (existing data is preserved)...');
       await runFile(conn, path.join('migrations', '001_activity_logs.sql'));
       await runFile(conn, path.join('migrations', '002_bookings.sql'));
+      await runFile(conn, path.join('migrations', '003_booking_routes.sql'));
       return;
     }
 
@@ -100,6 +101,7 @@ if (imagesOnly) {
       await runFile(conn, 'schema.sql');
       await runFile(conn, path.join('migrations', '001_activity_logs.sql'));
       await runFile(conn, path.join('migrations', '002_bookings.sql'));
+      await runFile(conn, path.join('migrations', '003_booking_routes.sql'));
     }
 
     console.log('Seeding...');

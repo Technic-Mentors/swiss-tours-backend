@@ -42,6 +42,7 @@ router.get('/promotions/active', asyncHandler(catalog.activePromotions));
 
 // enquiries + whatsapp
 router.get('/bookings/options', handleAsync(bookings.options));
+router.get('/rates', handleAsync(bookings.rates));
 router.post('/bookings/route', handleAsync(bookings.calculate));
 router.post('/bookings/quote', handleAsync(bookings.calculate));
 router.post('/bookings', (req,res,next)=>receiptUpload(req,res,(err)=>{
