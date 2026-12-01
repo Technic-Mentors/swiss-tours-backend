@@ -223,11 +223,13 @@ async function options(req, res) {
       name: l.name,
       postcode: l.postcode,
       country: l.country,
+      lat: l.lat === null ? null : Number(l.lat),
+      lng: l.lng === null ? null : Number(l.lng),
       isOrigin: Number(l.is_origin) === 1,
       hasPrice: pricedIds.has(Number(l.id)),
     })),
     bank: config.bank || {},
-    rules: { enable_return: true, enable_chauffeur: true, enable_bank_transfer: false, ...(config.rules || {}) },
+    rules: { enable_return: true, enable_bank_transfer: true, ...(config.rules || {}) },
   });
 }
 
@@ -250,6 +252,12 @@ async function calculate(req, res) {
 
   const fromId = Number(body.from_location_id) || null;
   const toId = Number(body.to_location_id) || null;
+  if (fromId || toId) {
+    const from = findLocation(pricing, fromId), to = findLocation(pricing, toId);
+    if (!from || !to) throw ApiError.badRequest('A selected booking location is no longer active. Choose current locations from the list.');
+    if (from.id === to.id) throw ApiError.badRequest('Pickup and destination must be different locations.');
+    if (Number(from.is_origin) !== 1 && Number(to.is_origin) !== 1) throw ApiError.badRequest('One end of the journey must be a configured route origin.');
+  }
   const pack = (estimates, extra) => {
     const chosen = vehicleId ? estimates[vehicleId] : null;
     res.json({
@@ -380,29 +388,35 @@ async function submit(req, res) {
   const returnAt = body.return_trip ? validDatetime(body.return_at, false) : null;
   if (!pickupAt || (body.return_trip && (!returnAt || returnAt <= pickupAt))) throw ApiError.badRequest('Choose a pickup at least 24 hours from now and a valid return date.');
   const settingsRows=await query('SELECT setting_key,setting_value FROM booking_settings WHERE setting_key IN (\'booking_rules\',\'bank_details\')');
-  const saved=parsedConfig(settingsRows), rules={enable_return:true,enable_chauffeur:true,enable_bank_transfer:false,...(saved.rules||{})};
+  const saved=parsedConfig(settingsRows), rules={enable_return:true,enable_bank_transfer:true,...(saved.rules||{})};
   if(body.return_trip&&!rules.enable_return) throw ApiError.badRequest('Return trips are temporarily unavailable.');
-  if(body.payment_method==='chauffeur'&&!rules.enable_chauffeur) throw ApiError.badRequest('Pay to Chauffeur is temporarily unavailable.');
-  if(body.payment_method==='bank_transfer'){
-    const bank=saved.bank||{};
-    if(!rules.enable_bank_transfer||!bank.bank_name||!bank.account_holder||!bank.iban) throw ApiError.badRequest('Bank transfer is not currently configured. Please choose Pay to Chauffeur.');
-  }
+  /* Bank transfer is the only payment method now, so an incomplete or
+     switched-off setup means the whole booking form has nothing to offer. */
+  const bank=saved.bank||{};
+  if(!rules.enable_bank_transfer||!bank.bank_name||!bank.account_holder||!bank.iban) throw ApiError.badRequest('Bookings are not currently available. Please contact us.');
   const maxDays=Number(rules.max_advance_days||0);
   if(maxDays>0&&pickupAt.getTime()>Date.now()+maxDays*24*60*60*1000) throw ApiError.badRequest(`Bookings can be made up to ${maxDays} days in advance.`);
-  if (!['chauffeur','bank_transfer'].includes(body.payment_method)) throw ApiError.badRequest('Choose an available payment method.');
-  const vehicle = await queryOne('SELECT id,name,passengers,suitcases,hand_bags FROM vehicles WHERE id=? AND is_visible=1', [Number(body.vehicle_id)]);
+  if (body.payment_method !== 'bank_transfer') throw ApiError.badRequest('Bank transfer is the only available payment method.');
+  const vehicle = await queryOne(`SELECT v.id,v.name,v.passengers,v.suitcases,v.hand_bags
+    FROM vehicles v LEFT JOIN vehicle_pricing p ON p.vehicle_id=v.id
+    WHERE v.id=? AND v.is_visible=1 AND COALESCE(p.is_available,1)=1`, [Number(body.vehicle_id)]);
   if (!vehicle) throw ApiError.badRequest('The selected vehicle is no longer available.');
   const pax = Number(body.passengers), luggage = Number(body.suitcases), waitingMinutes=Number(body.waiting_minutes||0);
   if (!Number.isInteger(pax) || pax < 1 || pax > vehicle.passengers || !Number.isInteger(luggage) || luggage < 0 || luggage > vehicle.suitcases) throw ApiError.badRequest('Passenger or luggage count exceeds the selected vehicle capacity.');
   if(!Number.isInteger(waitingMinutes)||waitingMinutes<0||waitingMinutes>1440) throw ApiError.badRequest('Waiting time must be between 0 and 1,440 minutes.');
   const receipt = inspectReceipt(req.file);
-  if (body.payment_method === 'bank_transfer' && !receipt) throw ApiError.badRequest('Upload your bank transfer receipt to continue.');
   /* A journey picked off the list is priced from the rate sheet and needs no
      coordinates at all; a typed address needs them. Either way the price is
      worked out here, on the server, from the same code the quote uses. */
   const pricing = await loadPricing();
   const fromLocation = Number(body.from_location_id) || null;
   const toLocation = Number(body.to_location_id) || null;
+  if (fromLocation || toLocation) {
+    const from = findLocation(pricing, fromLocation), to = findLocation(pricing, toLocation);
+    if (!from || !to) throw ApiError.badRequest('A selected booking location is no longer active. Choose current locations from the list.');
+    if (from.id === to.id) throw ApiError.badRequest('Pickup and destination must be different locations.');
+    if (Number(from.is_origin) !== 1 && Number(to.is_origin) !== 1) throw ApiError.badRequest('One end of the journey must be a configured route origin.');
+  }
   const onTheList = Boolean(fromLocation && toLocation && findLocation(pricing, fromLocation) && findLocation(pricing, toLocation));
 
   const origin = point(body.pickup_lat, body.pickup_lng), destination = point(body.dropoff_lat, body.dropoff_lng);
@@ -422,15 +436,16 @@ async function submit(req, res) {
   const routeLocationId = onTheList
     ? (Number(findLocation(pricing, fromLocation).is_origin) === 1 ? toLocation : fromLocation)
     : null;
-  /* Bank transfer is only honest once there is a figure to transfer. The form
-     hides it without one, and this is the same rule on the server: a request
-     that arrives anyway is refused before the receipt is written to disk, so
-     nobody ends up having paid an amount we never quoted. */
-  if (body.payment_method === 'bank_transfer' && priceInfo.estimate == null) {
-    throw ApiError.badRequest('We need to confirm the price for this journey before it can be paid by bank transfer. Please choose Pay to Chauffeur and our team will send you the amount.', 'price_not_available');
-  }
+  /* A receipt can only prove a transfer against a known amount. When the
+     price is known the form already asked for one before letting the guest
+     submit, so its absence here means something went wrong client-side -
+     worth refusing rather than silently skipping verification. When the
+     price is not yet known, there is nothing to transfer against, so no
+     receipt is asked for: the booking goes to pending review, and our team
+     confirms the price and sends payment instructions afterwards. */
+  if (priceInfo.estimate != null && !receipt) throw ApiError.badRequest('Upload your bank transfer receipt to continue.');
   const reference = `STT-${new Date().toISOString().slice(2,10).replaceAll('-','')}-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
-  const status = body.payment_method === 'bank_transfer' ? 'pending_payment_verification' : 'pending';
+  const status = receipt ? 'pending_payment_verification' : 'pending';
   let receiptStoredPath=null, connectionResult;
   try { connectionResult = await transaction(async (conn) => {
     const [insert] = await conn.execute(`INSERT INTO bookings (reference,idempotency_key,status,payment_method,full_name,email,phone,country,pickup,dropoff,pickup_lat,pickup_lng,dropoff_lat,dropoff_lng,route_location_id,pickup_at,return_at,return_trip,passengers,suitcases,waiting_minutes,flight_number,requirements,vehicle_id,vehicle_name,distance_km,duration_minutes,return_distance_km,return_duration_minutes,route_geometry,return_route_geometry,pricing_snapshot,estimated_total,manual_quote)

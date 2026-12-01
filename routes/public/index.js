@@ -8,6 +8,7 @@ const vehicles = require('../../controllers/public/vehiclesController');
 const catalog = require('../../controllers/public/catalogController');
 const enquiries = require('../../controllers/public/enquiriesController');
 const bookings = require('../../controllers/public/bookingsController');
+const bookingActions = require('../../controllers/public/bookingActionsController');
 const multer = require('multer');
 const { ApiError, asyncHandler: handleAsync } = require('../../middleware/errorHandler');
 const receiptUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1 } }).single('receipt');
@@ -42,6 +43,8 @@ router.get('/promotions/active', asyncHandler(catalog.activePromotions));
 
 // enquiries + whatsapp
 router.get('/bookings/options', handleAsync(bookings.options));
+router.post('/booking-actions/inspect', handleAsync(bookingActions.inspect));
+router.post('/booking-actions/act', handleAsync(bookingActions.act));
 router.get('/rates', handleAsync(bookings.rates));
 router.post('/bookings/route', handleAsync(bookings.calculate));
 router.post('/bookings/quote', handleAsync(bookings.calculate));

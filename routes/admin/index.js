@@ -31,6 +31,9 @@ router.patch('/bookings/:id/payment', asyncHandler(bookings.payment));
 router.post('/bookings/:id/notes', asyncHandler(bookings.addNote));
 router.get('/booking-settings', asyncHandler(bookings.settings));
 router.put('/booking-settings', asyncHandler(bookings.saveSettings));
+router.post('/booking-settings/locations', asyncHandler(bookings.createLocation));
+router.put('/booking-settings/locations/:id', asyncHandler(bookings.updateLocation));
+router.delete('/booking-settings/locations/:id', asyncHandler(bookings.deleteLocation));
 
 router.get('/auth/me', asyncHandler(auth.me));
 router.put('/auth/profile', asyncHandler(auth.updateProfile));

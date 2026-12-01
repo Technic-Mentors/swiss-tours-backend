@@ -6,6 +6,7 @@ const settings = require('./settings');
 const fs = require('fs');
 const path = require('path');
 const { queryOne } = require('../config/db');
+const { createBookingActionLinks } = require('./bookingActions');
 
 /* Where submitted receipts are stored. Kept as a literal rather than imported
    from the bookings controller, which requires this file - a cycle would
@@ -297,6 +298,7 @@ function buttonsBlock(buttons) {
   const styles = {
     whatsapp: 'background:#25d366;color:#06301a;border:1px solid #25d366',
     primary: 'background:#0a121e;color:#f5f1ea;border:1px solid #0a121e',
+    danger: 'background:#8c3a33;color:#ffffff;border:1px solid #8c3a33',
     plain: 'background:#ffffff;color:#7a5c25;border:1px solid #e0d9cc',
   };
   return `<div style="margin-top:26px">${list
@@ -461,6 +463,10 @@ async function sendBookingMail({ kind, booking, note = '' }) {
       : '';
 
   const whatsapp = normalizeWhatsAppNumber(await settings.get('whatsapp_number', ''));
+  const actionLinks =
+    kind === 'new' && toAdmin && ['pending', 'pending_payment_verification'].includes(booking.status)
+      ? await createBookingActionLinks(booking.id, env.siteUrl)
+      : {};
 
   const customerHtml = mailShell(
     eyebrow,
@@ -482,10 +488,11 @@ async function sendBookingMail({ kind, booking, note = '' }) {
       detailsBlock('Journey', journey) +
       price +
       (booking.payment_method === 'bank_transfer'
-        ? noteBlock('A payment receipt was uploaded. Open the booking to view it and verify the payment before confirming.')
+        ? noteBlock('A payment receipt was uploaded and is attached. Confirming this booking also approves the receipt.')
         : '') +
       buttonsBlock([
-        { href: `${env.siteUrl}/admin/bookings`, label: 'Open in admin', tone: 'primary' },
+        actionLinks.confirm && { href: actionLinks.confirm, label: 'Confirm Booking', tone: 'primary' },
+        actionLinks.reject && { href: actionLinks.reject, label: 'Reject Booking', tone: 'danger' },
         normalizeWhatsAppNumber(booking.phone) && {
           href: `https://wa.me/${normalizeWhatsAppNumber(booking.phone)}`,
           label: 'Reply on WhatsApp',
@@ -493,6 +500,36 @@ async function sendBookingMail({ kind, booking, note = '' }) {
         },
       ]),
   );
+
+  const adminUpdateSubject =
+    kind === 'new'
+      ? adminSubject
+      : `${booking.reference} · ${kind === 'payment_rejected' ? 'Payment receipt needs attention' : `Booking ${status.toLowerCase()} update`}`;
+  const adminUpdateHtml =
+    kind === 'new'
+      ? adminHtml
+      : mailShell(
+          kind === 'payment_rejected' ? 'Payment receipt needs attention' : 'Booking status updated',
+          referenceBlock(booking, status) +
+            messageBlock(
+              kind === 'payment_rejected'
+                ? `Internal update: the payment receipt for ${booking.reference} was rejected.`
+                : `Internal update: booking ${booking.reference} is now ${status.toLowerCase()}.`,
+            ) +
+            detailsBlock('Customer', customerRows) +
+            detailsBlock('Journey', journey) +
+            price +
+            (note ? sectionText('Internal note', note) : '') +
+            (booking.payment_method === 'bank_transfer'
+              ? noteBlock(
+                  kind === 'payment_rejected'
+                    ? 'The customer has been notified that the receipt needs attention.'
+                    : note.toLowerCase().includes('receipt has been approved')
+                      ? 'The bank-transfer receipt was approved together with this booking confirmation.'
+                      : 'Bank-transfer receipt status is available in the admin booking record.',
+                )
+              : ''),
+        );
 
   /* The plain-text alternative, for clients that refuse HTML. */
   const asText = (intro, rows) =>
@@ -518,9 +555,23 @@ async function sendBookingMail({ kind, booking, note = '' }) {
         to: toAdmin,
         replyTo: booking.email || undefined,
         attachments: booking.payment_method === 'bank_transfer' ? await receiptAttachment(booking) : [],
-        subject: kind === 'new' ? adminSubject : subject,
-        text: asText(kind === 'new' ? adminBody : customerBody, [...customerRows, ...journey]),
-        html: adminHtml,
+        subject: adminUpdateSubject,
+        text: kind === 'new'
+          ? [
+              asText(adminBody, [...customerRows, ...journey]),
+              actionLinks.confirm ? `Confirm booking: ${actionLinks.confirm}` : '',
+              actionLinks.reject ? `Reject booking: ${actionLinks.reject}` : '',
+            ].filter(Boolean).join('\n\n')
+          : [
+              `Internal booking update: ${booking.reference} is ${status.toLowerCase()}.`,
+              '',
+              ...customerRows.map(([label, value]) => `${label}: ${value}`),
+              ...journey.map(([label, value]) => `${label}: ${value}`),
+              '',
+              priceLine,
+              note ? `\nInternal note: ${note}` : '',
+            ].join('\n'),
+        html: adminUpdateHtml,
       });
     }
     return { sent: true };

@@ -93,6 +93,7 @@ if (imagesOnly) {
       await runFile(conn, path.join('migrations', '001_activity_logs.sql'));
       await runFile(conn, path.join('migrations', '002_bookings.sql'));
       await runFile(conn, path.join('migrations', '003_booking_routes.sql'));
+      await runFile(conn, path.join('migrations', '004_booking_email_actions.sql'));
       return;
     }
 
@@ -102,6 +103,7 @@ if (imagesOnly) {
       await runFile(conn, path.join('migrations', '001_activity_logs.sql'));
       await runFile(conn, path.join('migrations', '002_bookings.sql'));
       await runFile(conn, path.join('migrations', '003_booking_routes.sql'));
+      await runFile(conn, path.join('migrations', '004_booking_email_actions.sql'));
     }
 
     console.log('Seeding...');
